@@ -4,16 +4,16 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `app/sim.py` | 纯标准库核心：配置、帧/队列/记录/事件、暂停计时、隔离与恢复状态机、准入与丢弃、拍推进、快照查询 |
+| `app/sim.py` | 纯标准库核心：配置、帧/队列/记录/事件、暂停计时、隔离与恢复状态机、准入与丢弃、拍推进、快照查询；存储队列为保序哈希表 `FrameQueue`，支持按号 O(1) 定位/摘除 |
 | `app/models.py` | Pydantic 请求模型；字段名与帧类型的宽松别名兼容（`id/type/class/...`、中文「存储/管理」等） |
 | `app/main.py` | FastAPI 路由（12 个路径）、中文 Swagger（`/docs`）、统一 409 业务错误、线程锁、CORS |
 | `Dockerfile` | `python:3.11-slim-bookworm`，先装依赖再拷代码，非 root 用户，`HEALTHCHECK`，`uvicorn app.main:app` |
 | `docker-compose.yml` | `pfc-drill`（端口 8000、健康检查、`restart`）+ 可选 `selftest` profile |
 | `requirements.txt` | 运行时依赖锁定组合（FastAPI 0.115.6 / Pydantic 2.10.4 / Uvicorn 0.34.0 等，已按该组合实测） |
 | `requirements-dev.txt` | 测试依赖（httpx、pytest、PyYAML） |
-| `scripts/self_test.py` | 核心状态机自测，**77 项断言**，仅标准库；容器内可跑 |
-| `scripts/api_smoke.py` | 对运行中服务的 HTTP 端到端冒烟，**54 项断言**，仅标准库 urllib |
-| `tests/test_api.py` | FastAPI TestClient 接口测试，**9 个用例** |
+| `scripts/self_test.py` | 核心状态机自测，**107 项断言**，仅标准库；容器内可跑 |
+| `scripts/api_smoke.py` | 对运行中服务的 HTTP 端到端冒烟，**99 项断言**，仅标准库 urllib |
+| `tests/test_api.py` | FastAPI TestClient 接口测试，**11 个用例** |
 | `README.md` | 启动、API、curl 全流程手册、语义与边界 |
 | `.dockerignore` / `.gitignore` | 构建上下文与 Git 忽略规则 |
 
@@ -53,6 +53,14 @@ docker compose --profile selftest run --rm selftest   # 容器内跑核心自测
 7. **可丢弃积压存储帧腾位**
    - `POST /isolation/discard-storage` 支持 `count`（最老 N，FIFO）、`numbers`（指定编号）、
      省略=全部；逐帧记录 `dropped / isolated_backlog_reclaim` 与事件；返回丢弃编号和最新快照。
+   - **按号清理优化**（第 7 条补充）：存储队列改为保序哈希表 `FrameQueue`，
+     按编号定位/摘除为 O(1)，只清队尾几帧时**不扫过其余积压**；批量清理逐号 O(1)，
+     **不逐帧重扫队列**（旧 `deque.remove` 为每帧 O(n)，批量 O(n²)）。
+     返回**按入队顺序**排列的实际丢弃编号，汇总到一条 `frame_discarded` 事件。
+   - **整批退回**：名单中任一编号不是当前存储队列中的帧（不存在 / 曾被拒收 / 已发送 /
+     已丢弃 / 管理帧）即整体 409，队列、帧记录与事件**完全不变**（先整批校验再摘除）。
+   - **空名单 `[]`**：显式丢弃 0 帧、不产生事件（与旧实现「空列表落到全部」不同）。
+   - 腾出的槽位立即可被新管理帧使用；剩余存储帧恢复后仍按原入队序发送；`count` 用法保留。
 8. **管理帧不能因存储帧占位被拒收**
    - 调度上管理帧严格优先（每拍先取管理队首）；准入上两级共享容量但管理帧在有余位时
      无条件入队；隔离态经丢弃回收后管理帧必然有槽位，冒烟与自测覆盖
@@ -88,9 +96,11 @@ docker compose --profile selftest run --rm selftest   # 容器内跑核心自测
 
 | 验证项 | 命令 | 结果 |
 | --- | --- | --- |
-| 核心状态机自测（含两个必测场景） | `python3 scripts/self_test.py` | **77 项断言全部通过，exit 0**，5 个场景 |
-| FastAPI 接口测试 | `PYTHONPATH=/tmp/pylibs2:/workspace python3 -m pytest tests/ -q`（FastAPI 0.115.6 / Pydantic 2.10.4） | **9 passed**（仅 1 条 TestClient/anyio 弃用告警，与业务无关） |
-| 真实服务 HTTP 端到端冒烟 | 启动 `uvicorn app.main:app --port 8000` 后 `python3 scripts/api_smoke.py` | **54 项断言全部通过，exit 0**，覆盖续期触发、隔离拒收、丢弃、管理优先、恢复中再暂停、记录查询 |
+| 核心状态机自测（含两个必测场景 + 按号清理） | `python3 scripts/self_test.py` | **107 项断言全部通过，exit 0**，6 个场景 |
+| FastAPI 接口测试 | `PYTHONPATH=/tmp/pylibs:/workspace python3 -m pytest tests/ -q`（FastAPI 0.115.6 / Pydantic 2.10.4 / Starlette 0.41.3，按 requirements 锁定组合） | **11 passed**（含 2 个新增按号清理用例；仅 1 条 TestClient/anyio 弃用告警，与业务无关） |
+| 真实服务 HTTP 端到端冒烟 | 启动 `uvicorn app.main:app --port 8000` 后 `python3 scripts/api_smoke.py` | **99 项断言全部通过，exit 0**，新增覆盖队尾按号清理、空名单、混合无效编号整批退回、释放槽位即收管理帧、恢复后原序发送 |
+| 按号清理实测（本环境 HTTP） | `POST /isolation/discard-storage {"numbers":[8,7]}` → `[7,8]`，队列 `[1..6]`，free=2；`{"numbers":[2,999]}` → 409，队列与事件数不变；`{"numbers":[]}` → `[]` | 通过（见下方实测输出摘要） |
+| 复杂度实测（核心） | 1000 帧积压中清理队尾 `[998,1000]`，插桩统计队列 `__iter__` 调用 = 0（不扫其余积压） | 通过 |
 | Swagger / OpenAPI | `curl http://127.0.0.1:8000/docs`、`/openapi.json` | `/docs` HTTP 200 且标题为「PFC 单出口：暂停 / 隔离 / 恢复演练 - Swagger UI」；`/openapi.json` 200，12 个路径，PUT /config 请求体 Schema 正常 |
 | Compose 文件 | PyYAML 解析 `docker-compose.yml` | 两个服务（`pfc-drill`、`selftest` profile）、端口/构建/健康检查/命令均正确；引用文件全部存在 |
 | 依赖可复现安装 | `pip install --target /tmp/pylibs-req -r requirements.txt` | 成功，导入 fastapi 0.115.6 / pydantic 2.10.4 |
@@ -102,6 +112,16 @@ docker compose --profile selftest run --rm selftest   # 容器内跑核心自测
 
 - **暂停续期沿用拍数**：`self_test.py` 场景 2 的 2a/2b；HTTP 冒烟与 `tests/test_api.py::test_full_http_flow_renewal_and_repause` 同样覆盖。
 - **恢复中再次暂停重算**：`self_test.py` 场景 4（t5 清零、t8 恢复、t9 发帧）；HTTP 冒烟步骤 7；接口测试同一全流程用例。
+
+本轮「按号清理」实测输出摘要（真实 Uvicorn + HTTP，非仅单测）：
+
+```
+隔离触发后 {"numbers":[8,7]} -> discarded=[7,8]，queue=[1,2,3,4,5,6]，free=2
+{"numbers":[2,999]}         -> HTTP 409 InvalidOperationError；events 12->12；#3 仍 queued
+{"numbers":[]}              -> discarded=[]
+恢复后逐拍发送             -> [1,2,3,4,5,6]（原入队序）
+1000 帧积压清理队尾         -> 队列 __iter__ 调用 0 次（不扫其余积压）
+```
 
 ## 四、待补 / 已知边界
 
@@ -121,10 +141,19 @@ docker compose --profile selftest run --rm selftest   # 容器内跑核心自测
 4. 暂停以**离散拍数**计量，未映射真实毫秒/秒；如需墙钟 PFC 时长可在拍模型外加时间轴。
 5. 接口对帧类型/字段名做了宽松兼容，若后续对接严格客户端，建议以 OpenAPI schema
    中的 `number` / `kind`（`storage` | `management`）为准。
+6. **按号清理的复杂度边界**：本实现保证**不扫其余积压**、**批量不逐帧重扫队列**
+   （按号定位 O(1)，按数量为单趟取前 N）。若未来要求在**任意位置**同时按下标与标准差
+   执行更复杂的选择（例如按优先级/时间窗筛选），需在 `FrameQueue` 之上再建索引；
+   当前接口的两种用法（点名、最老 N）均已满足任务要求。
+7. 名单内重复编号按首次出现计（同一帧只摘除一次），与旧实现行为一致；未额外报错。
 
 ## 五、交付前核对记录
 
 - 已核对工作区全部新增文件与 `docker-compose.yml`/`Dockerfile` 引用一致性；
 - 已清理 `__pycache__` 等本地产物（`.gitignore`/`.dockerignore` 已覆盖）；
-- 未执行 git commit（用户未要求）；所有交付物位于 `/workspace` 工作树，
-  初始提交 `6ddca80` 为空的平台档案提交，`git status` 可见全部新增文件。
+- 本轮改动核对：`app/sim.py` 存储队列改为 `FrameQueue`（保序哈希表），
+  `discard_storage` 重写为「整批校验→O(1) 摘除」，`/tick` 调度改用 `peek_left/pop_left`；
+  其余队列消费路径（占用统计、快照、准入、容量校验）行为不变，全部既有断言通过。
+- 文档同步：README 第 1/4/5 节、`models.py` 的 `numbers` 字段说明、本文件与测试计数
+  已按新语义更新（README 第 5 步修正为「隔离态新管理帧优先发送」的准确演示）。
+- 未执行 git commit（用户未要求）；所有交付物位于 `/workspace` 工作树。

@@ -139,6 +139,49 @@ def main() -> int:
     check(occ["total"] <= occ["capacity"] and occ["storage"] + occ["management"] == occ["total"],
           f"最终两级占用不变量成立：{occ}")
 
+    # ---- 按号清理：队尾两帧 + 名单混入无效编号 -> 整批退回 ----
+    call("POST", "/reset", {"config": {"buffer_capacity": 8, "trigger_ticks": 2, "recovery_ticks": 3}})
+    for n in range(1, 9):
+        call("POST", "/frames", {"number": n, "kind": "storage"})
+    call("POST", "/storage/pause", {"duration_ticks": 10})
+    post_tick()
+    t_iso = post_tick()
+    check(t_iso["isolation_after"] == "isolated", "按号清理场景：连续 2 拍后进入隔离")
+    disc = call("POST", "/isolation/discard-storage", {"numbers": [8, 7]})
+    check(disc["discarded_numbers"] == [7, 8], "队尾点名清理按入队序返回 [7, 8]")
+    check(disc["state"]["queues"]["storage"] == [1, 2, 3, 4, 5, 6], "其余积压保持原序")
+    check(disc["state"]["occupancy"]["free"] == 2, "腾出 2 个槽位")
+
+    empty = call("POST", "/isolation/discard-storage", {"numbers": []})
+    check(empty["discarded_numbers"] == [] and empty["discarded_count"] == 0,
+          "空名单丢弃 0 帧（不等于全部）")
+    check(empty["state"]["queues"]["storage"] == [1, 2, 3, 4, 5, 6], "空名单后队列不变")
+
+    # 按数量（最老 N）的旧用法保留
+    by_count = call("POST", "/isolation/discard-storage", {"count": 1})
+    check(by_count["discarded_numbers"] == [1], "按数量丢弃最老 1 帧 #1")
+    check(by_count["state"]["queues"]["storage"] == [2, 3, 4, 5, 6], "按数量丢弃后队列余量正确")
+
+    ev_before = call("GET", "/events?limit=5000")["total"]
+    bad = call("POST", "/isolation/discard-storage", {"numbers": [3, 999]}, expect_status=409)
+    check(bad is not None and bad.get("code") == "InvalidOperationError",
+          "名单混入无效编号 -> 409 InvalidOperationError")
+    after = call("GET", "/state")
+    check(after["queues"]["storage"] == [2, 3, 4, 5, 6], "整批退回后队列保持原序")
+    check(call("GET", "/events?limit=5000")["total"] == ev_before, "整批退回后事件数不变")
+    check(call("GET", "/frames/3")["status"] == "queued", "整批退回后 #3 未被半批摘除")
+
+    call("POST", "/frames", {"number": 100, "kind": "management"})
+    t_m = post_tick()
+    check(t_m["sent"] is not None and t_m["sent"]["number"] == 100,
+          "腾出的槽位立即可收管理帧，下一拍严格优先发送 #100")
+    call("POST", "/storage/resume")
+    for _ in range(3):
+        post_tick()
+    sent_after = [post_tick()["sent"] for _ in range(5)]
+    check([s["number"] for s in sent_after if s] == [2, 3, 4, 5, 6],
+          "恢复后剩余存储帧仍按原入队序发送")
+
     print(f"\nHTTP 冒烟断言 {CHECKS} 项，失败 {len(FAILURES)} 项")
     if FAILURES:
         for msg in FAILURES:

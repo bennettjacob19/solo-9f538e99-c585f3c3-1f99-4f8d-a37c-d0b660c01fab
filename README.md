@@ -28,7 +28,16 @@
   - 隔离态提交的新存储帧一律拒收（记录 `rejected / isolated`，HTTP 200，帧记录可查）；
   - 仅隔离态允许调用丢弃接口，按 FIFO 丢弃最老 N 帧或按编号丢弃积压存储帧，
     记录 `dropped / isolated_backlog_reclaim`，释放缓存；
+  - **按号清理**（`numbers`）：按编号直接定位队列内帧并摘除，**不扫过其余积压**；
+    批量清理逐号定位、**不逐帧重扫队列**。返回按入队顺序排列的实际丢弃编号。
+    名单中任一编号不在存储队列（不存在 / 曾被拒收 / 已发送 / 已丢弃 / 管理帧）即
+    **整批退回（409）**，队列、帧记录与事件完全不变；空名单 `[]` 表示丢弃 0 帧
+    （不等于「全部」）。
+  - 释放的槽位立即可被新到达的管理帧使用；剩余存储帧恢复后仍按原入队序发送。
   - **隔离前绝不丢弃已接收帧**（丢弃接口在正常态返回 409）。
+- **按号清理**算法：存储队列为「保留插入顺序的哈希表」，按编号定位/摘除为 O(1)，
+  单帧清理不遍历其余积压；批量清理逐号 O(1)、不逐帧重扫。旧实现 `deque.remove`
+  每帧需 O(n) 扫描，批量清理退化为 O(n²)。
 - **恢复**：隔离态下逐拍观察，某拍存储级无暂停则 `recovery_progress += 1`，
   暂停生效则立即清零；连续满 `recovery_ticks` 拍后拍末回到 `normal`，
   下一拍起恢复存储帧收发。**恢复观察期内再次暂停，恢复时间重新计算。**
@@ -86,9 +95,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 自测：
 
 ```bash
-python3 scripts/self_test.py            # 核心状态机 77 项断言，仅用标准库
-python3 -m pytest tests/ -q             # FastAPI 接口层 9 项测试（需 requirements-dev）
-python3 scripts/api_smoke.py http://127.0.0.1:8000   # 对运行中的服务做 54 项 HTTP 冒烟
+python3 scripts/self_test.py            # 核心状态机 107 项断言，仅用标准库
+python3 -m pytest tests/ -q             # FastAPI 接口层 11 项测试（需 requirements-dev）
+python3 scripts/api_smoke.py http://127.0.0.1:8000   # 对运行中的服务做 99 项 HTTP 冒烟
 ```
 
 ## 4. API 一览
@@ -107,7 +116,7 @@ python3 scripts/api_smoke.py http://127.0.0.1:8000   # 对运行中的服务做 
 | POST | `/storage/pause` | 设定/续延存储级暂停 `{duration_ticks?: n}`；省略/null = 无限暂停 |
 | POST | `/storage/resume` | 显式解除存储级暂停 |
 | POST | `/tick?count=1` | 推进拍（默认 1 拍，可连推最多 1000 拍），返回每拍报告与快照 |
-| POST | `/isolation/discard-storage` | 隔离态丢弃积压：`{count?: n}`（最老 N）或 `{numbers: [...]}`；都省略 = 全部 |
+| POST | `/isolation/discard-storage` | 隔离态丢弃积压：`{count?: n}`（最老 N）或 `{numbers?: [...]}`（按号清理）；都省略 = 全部；`numbers: []` = 丢弃 0 帧 |
 | GET | `/state` | 隔离状态、暂停状态、两级占用、队列编号、计时进度、计数、上一拍报告 |
 | GET | `/events?limit=200` | 事件时间线（暂停、发送、拒收、丢弃、触发、恢复、重置等） |
 
@@ -147,14 +156,26 @@ curl -s -X POST "$BASE/storage/pause" -H 'Content-Type: application/json' -d '{"
 curl -s -X POST "$BASE/tick" | python3 -m json.tool   # isolation_after = isolated
 curl -s "$BASE/state" | python3 -m json.tool
 
-# 4) 隔离中：新存储帧被拒收；丢弃最老积压 #1 腾位
+# 4) 隔离中：新存储帧被拒收；丢弃最老积压 #1 腾位，或按号清理队尾帧
 curl -s -X POST "$BASE/frames" -H 'Content-Type: application/json' \
   -d '{"number":5,"kind":"storage"}'                  # status=rejected, reason=isolated
 curl -s -X POST "$BASE/isolation/discard-storage" -H 'Content-Type: application/json' \
   -d '{"count":1}'                                    # discarded_numbers=[1]
 
-# 5) 管理帧不受存储占位影响：下一拍严格优先发送 #100
-curl -s -X POST "$BASE/tick" | python3 -m json.tool   # report.sent.number = 100
+# 4b) 按号清理队尾两帧（列表乱序输入，返回按入队序）；不扫其余积压
+curl -s -X POST "$BASE/isolation/discard-storage" -H 'Content-Type: application/json' \
+  -d '{"numbers":[4,3]}'                              # discarded_numbers=[3,4]
+# 4c) 名单混入无效编号 -> 409，整批退回，队列与事件不变
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE/isolation/discard-storage" \
+  -H 'Content-Type: application/json' -d '{"numbers":[2,999]}'   # 409
+# 4d) 空名单 = 丢弃 0 帧（不是「全部」）
+curl -s -X POST "$BASE/isolation/discard-storage" -H 'Content-Type: application/json' \
+  -d '{"numbers":[]}'                                 # discarded_numbers=[]
+
+# 5) 隔离态丢弃腾出的槽位立即可收管理帧；下一拍管理帧严格优先发送
+curl -s -X POST "$BASE/frames" -H 'Content-Type: application/json' \
+  -d '{"number":101,"kind":"management"}'             # status=queued（存储仍占位也能入队）
+curl -s -X POST "$BASE/tick" | python3 -c 'import sys,json; print(json.load(sys.stdin)["reports"][0]["sent"]["number"])'  # 101
 
 # 6) 恢复观察：解除暂停，连续 2 拍无暂停（进度 1->2，未满 3）
 curl -s -X POST "$BASE/storage/resume"
@@ -169,8 +190,8 @@ curl -s -X POST "$BASE/tick" >/dev/null
 curl -s -X POST "$BASE/tick" >/dev/null
 curl -s -X POST "$BASE/tick" | python3 -c 'import sys,json; r=json.load(sys.stdin)["reports"][0]; print(r["recovery_progress"], r["isolation_after"])'  # 3 isolated->normal
 
-# 8) 恢复后下一拍发送剩余最老存储帧 #2
-curl -s -X POST "$BASE/tick" | python3 -m json.tool
+# 8) 恢复后下一拍发送剩余最老存储帧 #2（#1 已丢、#3/#4 已按号清理、#101 已发送）
+curl -s -X POST "$BASE/tick" | python3 -c 'import sys,json; print(json.load(sys.stdin)["reports"][0]["sent"]["number"])'  # 2
 
 # 9) 查记录：拒收 / 丢弃 / 发送
 curl -s "$BASE/frames?status=rejected" | python3 -m json.tool

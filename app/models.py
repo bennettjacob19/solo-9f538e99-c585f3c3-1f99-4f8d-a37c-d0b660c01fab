@@ -126,7 +126,12 @@ class DiscardIn(BaseModel):
         default=None, ge=1, le=100_000, description="丢弃最老的 N 个队列内存储帧；省略且不指定 numbers 时丢弃全部"
     )
     numbers: Optional[List[int]] = Field(
-        default=None, description="按编号指定丢弃的队列内存储帧（按队列顺序移除并留痕）"
+        default=None,
+        description=(
+            "按编号指定丢弃的队列内存储帧。逐号 O(1) 定位、不扫其余积压；"
+            "任一编号不在存储队列（含已发送/已丢弃/管理帧）则整批 409 退回、队列与事件不变；"
+            "空数组 [] 表示丢弃 0 帧。返回按入队顺序排列的实际丢弃编号"
+        ),
     )
 
 

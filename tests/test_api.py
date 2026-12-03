@@ -202,6 +202,80 @@ def test_full_http_flow_renewal_and_repause(client: TestClient) -> None:
     assert occ["storage"] + occ["management"] == occ["total"]
 
 
+def _isolate_with_backlog(client: TestClient, numbers: range) -> None:
+    """提交存储帧并推进到隔离态（容量 8 / 触发 2 拍）。"""
+    client.put(
+        "/config", json={"buffer_capacity": 8, "trigger_ticks": 2, "recovery_ticks": 3}
+    )
+    for n in numbers:
+        assert client.post("/frames", json={"number": n, "kind": "storage"}).status_code == 200
+    client.post("/storage/pause", json={"duration_ticks": 10})
+    client.post("/tick")
+    assert client.post("/tick").json()["reports"][0]["isolation_after"] == "isolated"
+
+
+def test_discard_by_number_tail_and_empty_list(client: TestClient) -> None:
+    _isolate_with_backlog(client, range(1, 9))
+    # 队尾点名清理，列表乱序输入仍按入队序返回
+    d = client.post("/isolation/discard-storage", json={"numbers": [8, 7]}).json()
+    assert d["discarded_numbers"] == [7, 8]
+    assert d["discarded_count"] == 2
+    assert d["state"]["queues"]["storage"] == [1, 2, 3, 4, 5, 6]
+    assert d["state"]["occupancy"]["free"] == 2
+
+    # 空名单 = 丢 0 帧（不等于全部），队列不变
+    empty = client.post("/isolation/discard-storage", json={"numbers": []}).json()
+    assert empty["discarded_numbers"] == [] and empty["discarded_count"] == 0
+    assert empty["state"]["queues"]["storage"] == [1, 2, 3, 4, 5, 6]
+
+    # 腾出的槽位立即可收管理帧，下一拍严格优先发送
+    m = client.post("/frames", json={"number": 100, "kind": "management"})
+    assert m.json()["status"] == "queued"
+    t = client.post("/tick").json()["reports"][0]
+    assert t["sent"]["number"] == 100
+
+    # 恢复后剩余存储帧按原入队序发送
+    client.post("/storage/resume")
+    for _ in range(3):
+        client.post("/tick")
+    sent = [client.post("/tick").json()["reports"][0]["sent"] for _ in range(6)]
+    assert [s["number"] for s in sent if s] == [1, 2, 3, 4, 5, 6]
+
+
+def test_discard_number_list_with_invalid_entry_is_atomic(client: TestClient) -> None:
+    _isolate_with_backlog(client, range(1, 7))
+    before_queue = client.get("/state").json()["queues"]["storage"]
+    before_events = client.get("/events", params={"limit": 5000}).json()["total"]
+    before_dropped = client.get("/frames", params={"status": "dropped"}).json()["count"]
+
+    # 名单混入不存在的编号 -> 409，整批退回
+    r = client.post("/isolation/discard-storage", json={"numbers": [2, 999]})
+    assert r.status_code == 409
+    assert r.json()["code"] == "InvalidOperationError"
+    assert client.get("/state").json()["queues"]["storage"] == before_queue
+    assert client.get("/events", params={"limit": 5000}).json()["total"] == before_events
+    assert client.get("/frames", params={"status": "dropped"}).json()["count"] == before_dropped
+    assert client.get("/frames/2").json()["status"] == "queued"  # 未被半批摘除
+
+    # 名单混入管理帧 -> 409，整批退回
+    client.post("/frames", json={"number": 100, "kind": "management"})
+    r = client.post("/isolation/discard-storage", json={"numbers": [3, 100]})
+    assert r.status_code == 409
+    assert client.get("/state").json()["queues"]["storage"] == before_queue
+
+    # 名单混入已经丢弃的帧 -> 409，整批退回
+    ok = client.post("/isolation/discard-storage", json={"numbers": [1]})
+    assert ok.status_code == 200 and ok.json()["discarded_numbers"] == [1]
+    r = client.post("/isolation/discard-storage", json={"numbers": [2, 1]})
+    assert r.status_code == 409
+    assert client.get("/state").json()["queues"]["storage"] == before_queue[1:]
+
+    # 按数量丢弃的旧用法保留
+    d = client.post("/isolation/discard-storage", json={"count": 2}).json()
+    assert d["discarded_numbers"] == [2, 3]
+    assert d["state"]["queues"]["storage"] == [4, 5, 6]
+
+
 def test_discard_before_isolation_rejected_by_state(client: TestClient) -> None:
     client.put("/config", json=DEFAULT_CONFIG)
     client.post("/frames", json={"number": 1, "kind": "storage"})

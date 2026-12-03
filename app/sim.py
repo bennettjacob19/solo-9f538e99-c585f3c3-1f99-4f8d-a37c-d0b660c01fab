@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import itertools
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
@@ -132,6 +131,67 @@ class TickReport:
         return asdict(self)
 
 
+class FrameQueue:
+    """按入队顺序维护的帧队列，按帧编号 O(1) 定位 / 摘除。
+
+    设计要点（存储积压清理）：``dict`` 保留插入顺序，队首是首个 key，
+    队尾是 ``popitem()`` 的 last-key，定位/摘除均 O(1)。因此：
+
+    * 按编号点名摘除只需一次字典定位（``dict.pop``），**不扫过其余积压帧**；
+    * 批量摘除是多次 O(1) 定位，**不逐帧重扫队列**（旧的 ``deque.remove`` 是 O(n)）。
+
+    队列里只做**结构**摘除，不负责改帧状态、计数与事件；这些仍由
+    :meth:`Simulation.discard_storage` 统一处理。
+    """
+
+    __slots__ = ("_items",)
+
+    def __init__(self) -> None:
+        # dict 的插入顺序即入队顺序（帧编号在会话内唯一，可作键）。
+        self._items: Dict[int, FrameRecord] = {}
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items.values())
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+    def append(self, record: FrameRecord) -> None:
+        self._items[record.number] = record
+
+    def peek_left(self) -> FrameRecord:
+        """队首帧（最老入队者）。"""
+        return self._items[next(iter(self._items))]
+
+    def pop_left(self) -> FrameRecord:
+        return self._items.pop(next(iter(self._items)))
+
+    def get(self, number: int) -> Optional[FrameRecord]:
+        """按编号 O(1) 定位队列内帧；不在队列时返回 None。"""
+        return self._items.get(number)
+
+    def remove(self, number: int) -> Optional[FrameRecord]:
+        """按编号摘除；不在队列时返回 None（不扫其余积压）。"""
+        return self._items.pop(number, None)
+
+    def oldest(self, count: int) -> List[FrameRecord]:
+        """按入队顺序取最老 ``count`` 帧（单趟遍历，取够即停）。"""
+        if count <= 0:
+            return []
+        out: List[FrameRecord] = []
+        for record in self._items.values():
+            out.append(record)
+            if len(out) >= count:
+                break
+        return out
+
+    def numbers(self) -> List[int]:
+        return list(self._items)
+
+
 class Simulation:
     """单出口演练会话（内存态、单会话；加锁由 API 层负责）。"""
 
@@ -143,7 +203,7 @@ class Simulation:
     def _reset_state(self) -> None:
         self.tick: int = 0
         self.isolation: IsolationState = IsolationState.NORMAL
-        self.storage_q: Deque[FrameRecord] = deque()
+        self.storage_q: FrameQueue = FrameQueue()
         self.management_q: Deque[FrameRecord] = deque()
         self.frames: Dict[int, FrameRecord] = {}
         self.events: List[Event] = []
@@ -345,36 +405,63 @@ class Simulation:
         count: Optional[int] = None,
         numbers: Optional[List[int]] = None,
     ) -> List[int]:
-        """丢弃积压存储帧腾位。仅隔离态允许；默认丢弃最老的全部存储积压。"""
+        """丢弃积压存储帧腾位。仅隔离态允许；默认丢弃最老的全部存储积压。
+
+        语义（按号清理优化）：
+
+        * ``numbers`` 非空：按编号逐个摘除，均为 O(1) 定位，**不扫过其余积压**；
+          任一编号不是当前存储队列中的帧（不存在 / 曾被拒收 / 已发送 / 已丢弃 /
+          管理帧）即**整批退回**，队列与事件完全不变，不留半批。
+        * ``numbers`` 为空列表：显式空名单，丢弃 0 帧、不产生事件（不等于「全部」）。
+        * ``count`` 给定：按 FIFO 取最老 N 帧，单趟遍历队列，不做逐帧重扫。
+        * 两者都省略：丢弃全部存储积压。
+
+        返回**实际丢弃**且按入队顺序排列的编号；每帧记为
+        ``dropped / isolated_backlog_reclaim``，并汇总记录一条 ``frame_discarded`` 事件。
+        释放出的槽位立即可被后续管理帧使用；剩余存储帧保持原入队序。
+        """
         if self.isolation is not IsolationState.ISOLATED:
             raise InvalidOperationError(
                 "仅在存储优先级隔离态允许丢弃积压存储帧；隔离触发前不得丢弃已接收的帧"
             )
 
-        targets: List[FrameRecord] = []
-        if numbers:
+        if numbers is not None:
+            # 显式名单（含空名单）：先整批校验，再统一摘除，避免半批副作用。
+            # 名单内重复编号按首次出现计（同一帧只摘除一次，与旧行为一致）。
+            numbers = list(dict.fromkeys(numbers))
+            if not numbers:
+                return []
+            missing: List[int] = []
+            non_storage: List[int] = []
             for number in numbers:
                 record = self.frames.get(number)
                 if record is None:
-                    raise InvalidOperationError(f"帧编号 #{number} 不存在")
-                if record.kind != Kind.STORAGE.value:
-                    raise InvalidOperationError(f"帧 #{number} 是管理帧，不能作为存储积压丢弃")
-                if record.status != FrameStatus.QUEUED.value:
-                    raise InvalidOperationError(
-                        f"帧 #{number} 当前状态为 {record.status}，不是队列中的积压存储帧"
-                    )
-                targets.append(record)
+                    missing.append(number)
+                elif record.kind != Kind.STORAGE.value:
+                    non_storage.append(number)
+                elif self.storage_q.get(number) is None:
+                    missing.append(number)
+            if missing:
+                raise InvalidOperationError(
+                    f"帧编号 {missing} 不在存储队列中，整批退回，队列与事件保持不变"
+                )
+            if non_storage:
+                raise InvalidOperationError(
+                    f"帧编号 {non_storage} 是管理帧，不能作为存储积压丢弃；整批退回"
+                )
+            # 已校验齐全：O(1) 定位、按入队序（submit_seq 单调）摘除，不扫其余积压。
+            targets = [self.storage_q.get(n) for n in numbers]
+            assert all(record is not None for record in targets)  # 校验阶段已确保
+            targets.sort(key=lambda record: record.submit_seq)  # type: ignore[union-attr]
         else:
             if count is not None and count < 1:
                 raise InvalidOperationError("丢弃数量 count 必须为正整数")
             limit = len(self.storage_q) if count is None else min(count, len(self.storage_q))
-            targets = list(itertools.islice(self.storage_q, limit))
+            targets = self.storage_q.oldest(limit)
 
         discarded_numbers: List[int] = []
         for record in targets:
-            try:
-                self.storage_q.remove(record)
-            except ValueError:
+            if self.storage_q.remove(record.number) is None:
                 continue
             record.status = FrameStatus.DROPPED.value
             record.resolved_tick = self.tick
@@ -402,7 +489,7 @@ class Simulation:
         isolation_before = self.isolation.value
         event_types: List[str] = []
 
-        # 1) 调度发送：每拍至多一帧；管理帧严格优先；同级 FIFO（deque 即入队序）。
+        # 1) 调度发送：每拍至多一帧；管理帧严格优先；同级按入队顺序（deque / FrameQueue 均保序）。
         candidate: Optional[FrameRecord] = None
         if self.management_q:
             candidate = self.management_q[0]
@@ -411,7 +498,7 @@ class Simulation:
             and self.isolation is IsolationState.NORMAL
             and not paused
         ):
-            candidate = self.storage_q[0]
+            candidate = self.storage_q.peek_left()
 
         sent_dict: Optional[Dict[str, Any]] = None
         sent_kind: Optional[str] = None
@@ -419,7 +506,7 @@ class Simulation:
             if candidate.kind == Kind.MANAGEMENT.value:
                 self.management_q.popleft()
             else:
-                self.storage_q.popleft()
+                self.storage_q.pop_left()
             candidate.status = FrameStatus.SENT.value
             candidate.resolved_tick = tick
             sent_dict = candidate.to_dict()

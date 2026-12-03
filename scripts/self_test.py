@@ -10,7 +10,8 @@
   1. 暂停续期（续延）沿用已等待拍数，不重新计时；
   2. 恢复观察期内再次暂停，恢复时间重新计算。
 并覆盖：每拍一帧 / 管理优先 / 同级 FIFO、触发隔离条件、隔离拒收、
-丢弃腾位、管理帧保护路径、两级容量硬上限、隔离前不丢帧、全链路记录。
+丢弃腾位、按号清理（队尾定位 / 整批校验 / 空名单 / 恢复原序）、
+管理帧保护路径、两级容量硬上限、隔离前不丢帧、全链路记录。
 """
 
 from __future__ import annotations
@@ -273,6 +274,110 @@ def test_recovery_window_and_repause_reset() -> None:
     assert_capacity_invariant(sim, "recovery")
 
 
+def test_discard_by_number_bulk_and_invalid_lists() -> None:
+    section("场景 6：按号清理存储积压（队尾定位、整批校验、空名单、顺序与恢复）")
+    sim = Simulation(Config(buffer_capacity=8, trigger_ticks=2, recovery_ticks=3))
+    for number in range(1, 9):  # 8 帧按入队序 #1..#8
+        sim.submit_frame(number, "storage")
+    sim.set_pause(10)
+    sim.advance_tick()
+    sim.advance_tick()
+    check(sim.isolation is IsolationState.ISOLATED, "连续 2 拍暂停+积压后进入隔离")
+
+    # 队尾点名清理：列表乱序输入，返回仍按入队顺序；只摘队尾，不扫其余积压。
+    d = sim.discard_storage(numbers=[8, 7])
+    check(d == [7, 8], f"队尾点名丢弃按入队序返回 {d}（期望 [7, 8]）")
+    check(sim.storage_q.numbers() == [1, 2, 3, 4, 5, 6],
+          f"其余积压保持原序 {sim.storage_q.numbers()}")
+    check(sim.frames[7].status == "dropped" and sim.frames[8].status == "dropped",
+          "#7/#8 记为 dropped")
+    check(sim.occupancy()["free"] == 2, "腾出 2 个槽位")
+    event = [e for e in sim.events if e.type == "frame_discarded"][-1]
+    check(event.data["numbers"] == [7, 8], "frame_discarded 事件记录实际丢弃帧 #7,#8")
+
+    # 空名单 = 丢 0 帧，且不产生事件（不等于「全部」）。
+    events_before = len(sim.events)
+    check(sim.discard_storage(numbers=[]) == [], "空名单丢弃 0 帧")
+    check(len(sim.events) == events_before, "空名单不产生丢弃事件")
+    check(sim.storage_q.numbers() == [1, 2, 3, 4, 5, 6], "空名单后队列不变")
+
+    # 名单混入无效编号：整批退回，队列、记录、事件均不变。
+    events_before = len(sim.events)
+    queue_before = sim.storage_q.numbers()
+    raised = False
+    try:
+        sim.discard_storage(numbers=[2, 999])
+    except InvalidOperationError:
+        raised = True
+    check(raised, "名单混入不存在的编号 -> InvalidOperationError（整批退回）")
+    check(sim.storage_q.numbers() == queue_before, "退回后队列保持原序不变")
+    check(len(sim.events) == events_before, "退回后不产生任何事件（无半批副作用）")
+    check(sim.frames[2].status == "queued", "#2 仍为 queued，未被半批摘除")
+
+    # 名单混入已丢弃帧同样整批退回。
+    raised = False
+    try:
+        sim.discard_storage(numbers=[3, 7])
+    except InvalidOperationError:
+        raised = True
+    check(raised, "名单混入已丢弃帧 -> 整批退回")
+    check(sim.storage_q.numbers() == queue_before, "退回后队列仍不变")
+
+    # 名单混入管理帧同样整批退回。
+    sim.submit_frame(100, "management")
+    raised = False
+    try:
+        sim.discard_storage(numbers=[3, 100])
+    except InvalidOperationError:
+        raised = True
+    check(raised, "名单混入管理帧 -> 整批退回")
+    check(sim.storage_q.numbers() == queue_before, "退回后队列仍不变")
+
+    # 腾出的槽位立即可接纳管理帧；管理帧下一拍严格优先发送。
+    check(sim.occupancy()["free"] >= 1, "丢弃后仍有空位")
+    mgmt = sim.submit_frame(101, "management")
+    check(mgmt.status == "queued", "腾出的槽位立即可收管理帧 #101")
+    r = sim.advance_tick()
+    check(r.sent is not None and r.sent["number"] == 100, "下一拍优先发送先入队的 #100")
+    r = sim.advance_tick()
+    check(r.sent is not None and r.sent["number"] == 101, "再下一拍发送 #101")
+
+    # 恢复后剩余存储帧仍按原入队序发送。
+    sim.resume_pause()
+    for _ in range(3):
+        sim.advance_tick()
+    check(sim.isolation is IsolationState.NORMAL, "连续 3 拍无暂停后恢复")
+    sent = [sim.advance_tick().sent for _ in range(6)]
+    numbers = [s["number"] for s in sent if s]
+    check(numbers == [1, 2, 3, 4, 5, 6],
+          f"恢复后剩余存储帧按原序发送 {numbers}（期望 [1,2,3,4,5,6]）")
+    assert_capacity_invariant(sim, "discard-by-number")
+
+    # 大规模积压时按号摘除不遍历队列（对照旧的 deque.remove 逐帧 O(n) 扫描）。
+    big = Simulation(Config(buffer_capacity=1000, trigger_ticks=2, recovery_ticks=3))
+    for number in range(1, 1001):
+        big.submit_frame(number, "storage")
+    big.set_pause(10)
+    big.advance_tick()
+    big.advance_tick()
+    d = big.discard_storage(numbers=[998, 1000])
+    check(d == [998, 1000] and len(big.storage_q) == 998,
+          "1000 帧积压中清理队尾两帧成功")
+    check(big.storage_q.numbers()[:3] == [1, 2, 3] and 998 not in big.storage_q.numbers(),
+          "队尾清理后其余积压顺序与内容不变")
+
+    # 按数量（最老 N）用法保留：单趟取队首，不逐帧重扫。
+    by_count = Simulation(Config(buffer_capacity=8, trigger_ticks=2, recovery_ticks=3))
+    for number in range(1, 7):
+        by_count.submit_frame(number, "storage")
+    by_count.set_pause(10)
+    by_count.advance_tick()
+    by_count.advance_tick()
+    d_count = by_count.discard_storage(count=2)
+    check(d_count == [1, 2], f"按数量丢弃最老 2 帧 {d_count}（期望 [1, 2]）")
+    check(by_count.storage_q.numbers() == [3, 4, 5, 6], "按数量丢弃后队列余量顺序正确")
+
+
 def test_queries_and_records() -> None:
     section("场景 5：状态快照 / 帧记录过滤 / 事件时间线")
     sim = Simulation(Config(buffer_capacity=4, trigger_ticks=1, recovery_ticks=1))
@@ -307,6 +412,7 @@ def main() -> int:
     test_scheduling_priority_and_fifo()
     test_pause_renewal_carries_wait_ticks()
     test_isolation_reject_discard_and_management_protection()
+    test_discard_by_number_bulk_and_invalid_lists()
     test_recovery_window_and_repause_reset()
     test_queries_and_records()
 
